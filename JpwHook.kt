@@ -81,44 +81,24 @@ class JpwHook : IXposedHookLoadPackage {
         bypassRootBeer(cl)
         bypassAppSecurityModule(cl)
         hookSimAuthReactBridge(cl)
-        hookStartSimAuthOnly(cl)
         hookAnyActivityResume(cl)
         bypassSimVerification(cl)
         bypassSignatureAndIntegrity(cl)
         hookHttpCookieCapture(cl)
     }
 
-    private fun hookStartSimAuthOnly(cl: ClassLoader) {
-        try {
-            val reactUtilsClass = XposedHelpers.findClass("com.jio.jpss.AndroidReactUtils", cl)
-            reactUtilsClass.declaredMethods.filter { it.name == "startSimAuth" }.forEach { m ->
-                XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(p: MethodHookParam) {
-                        val userId = p.args.getOrNull(0)
-                        val cliList = p.args.getOrNull(1)
-                        val promiseObj = p.args.getOrNull(2)
-                        log("SIM_HOOK blocked startSimAuth -> userId=$userId | cliList=$cliList")
-                        if (promiseObj != null) {
-                            try {
-                                XposedHelpers.callMethod(promiseObj, "resolve", """{"status" :"true"}""")
-                                log("SIM_HOOK resolved startSimAuth Promise with true")
-                            } catch (t: Throwable) {
-                                log("SIM_HOOK startSimAuth promise err: ${t.message}")
-                            }
-                        }
-                        p.result = null
-                    }
-                })
-            }
-        } catch (t: Throwable) {
-            log("hookStartSimAuthOnly err: ${t.message}")
-        }
-    }
-
     private fun isFalseSimAuthStatus(resVal: String): Boolean {
         if (resVal.isEmpty()) return false
         return resVal.contains("\"status\"") &&
             (resVal.contains("\"status\" :\"false\"") || resVal.contains("\"status\":\"false\""))
+    }
+
+    private fun shouldForceTrueSimAuth(resVal: String): Boolean {
+        val trimmed = resVal.trim()
+        if (trimmed.equals("false", ignoreCase = true)) return true
+        if (isFalseSimAuthStatus(trimmed)) return true
+        return trimmed.contains("\"errorCode\"") &&
+            (trimmed.contains("\"SA00\"") || trimmed.contains("\"SA01\"") || trimmed.contains("\"SA03\""))
     }
 
     private fun hookSimAuthReactBridge(cl: ClassLoader) {
@@ -157,7 +137,7 @@ class JpwHook : IXposedHookLoadPackage {
                 })
             }
 
-            // 3. getSimAuthStatus(String json, Promise promise) -> sirf explicit false status ko true karein
+            // 3. getSimAuthStatus(String json, Promise promise) -> false / SA00 / SA01 / SA03 ko true karein
             val hookedPromiseClasses = ConcurrentHashMap.newKeySet<Class<*>>()
             reactUtilsClass.declaredMethods.filter { it.name == "getSimAuthStatus" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
@@ -172,9 +152,9 @@ class JpwHook : IXposedHookLoadPackage {
                                         val firstArg = rp.args.firstOrNull() ?: return
                                         val resVal = firstArg.toString()
                                         log("SIM_HOOK getSimAuthStatus resolve -> ${resVal.take(160)}")
-                                        if (isFalseSimAuthStatus(resVal)) {
+                                        if (shouldForceTrueSimAuth(resVal)) {
                                             rp.args[0] = """{"status" :"true"}"""
-                                            log("SIM_HOOK forced false getSimAuthStatus resolve to true")
+                                            log("SIM_HOOK forced false/error getSimAuthStatus resolve to true")
                                         }
                                     }
                                 })
