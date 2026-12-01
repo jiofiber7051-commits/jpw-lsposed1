@@ -105,23 +105,69 @@ class JpwHook : IXposedHookLoadPackage {
             (trimmed.contains("\"SA00\"") || trimmed.contains("\"SA01\"") || trimmed.contains("\"SA03\""))
     }
 
+    private fun resolveContextForSimAuth(instance: Any): Context? {
+        return try {
+            val reactCtx = XposedHelpers.getObjectField(instance, "reactContext") as? Context
+            val mCtx = XposedHelpers.getObjectField(instance, "mContext") as? Context
+            val constCtx = try {
+                XposedHelpers.getStaticObjectField(
+                    XposedHelpers.findClass("com.jio.jpss.utils.Constant", instance.javaClass.classLoader),
+                    "context"
+                ) as? Context
+            } catch (_: Throwable) { null }
+            reactCtx ?: mCtx ?: constCtx ?: appContextRef
+        } catch (_: Throwable) {
+            appContextRef
+        }
+    }
+
     private fun hookSimAuthReactBridge(cl: ClassLoader) {
         try {
             val reactUtilsClass = XposedHelpers.findClass("com.jio.jpss.AndroidReactUtils", cl)
             log("Found AndroidReactUtils for SIM Auth hook")
 
-            // 1. startSimAuth(String userId, String cliList, Promise promise)
+            // 1. startSimAuth(String userId, String cliList, Promise promise) -> trigger verifyOtpResponse flow
             reactUtilsClass.declaredMethods.filter { it.name == "startSimAuth" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
-                        val userId = p.args.getOrNull(0)
-                        val cliList = p.args.getOrNull(1)
+                        val userId = p.args.getOrNull(0)?.toString() ?: ""
+                        val cliList = p.args.getOrNull(1)?.toString() ?: ""
                         val promiseObj = p.args.getOrNull(2)
-                        log("SIM_HOOK blocked startSimAuth -> userId=$userId | cliList=$cliList")
-                        if (promiseObj != null) {
+                        log("SIM_HOOK intercepted startSimAuth -> userId=$userId | cliList=$cliList")
+
+                        val ctx = resolveContextForSimAuth(p.thisObject)
+                        if (ctx != null && userId.isNotEmpty()) {
+                            try {
+                                val commonUtil = XposedHelpers.getObjectField(p.thisObject, "commonUtility")
+                                if (commonUtil != null) {
+                                    XposedHelpers.callMethod(commonUtil, "setTechnicianIDToSharedPrefrences", ctx, userId)
+                                }
+                            } catch (t: Throwable) {
+                                log("SIM_HOOK setTechId err: ${t.message}")
+                            }
+                        }
+
+                        var invokedVerifyOtp = false
+                        if (ctx != null && promiseObj != null) {
+                            try {
+                                XposedHelpers.callMethod(
+                                    p.thisObject,
+                                    "verifyOtpResponse",
+                                    """{"IsSuccessful":true}""",
+                                    ctx,
+                                    promiseObj
+                                )
+                                invokedVerifyOtp = true
+                                log("SIM_HOOK invoked verifyOtpResponse with IsSuccessful=true")
+                            } catch (t: Throwable) {
+                                log("SIM_HOOK verifyOtpResponse call err: ${t.message}")
+                            }
+                        }
+
+                        if (!invokedVerifyOtp && promiseObj != null) {
                             try {
                                 XposedHelpers.callMethod(promiseObj, "resolve", """{"status" :"true"}""")
-                                log("SIM_HOOK resolved startSimAuth Promise with true")
+                                log("SIM_HOOK fallback resolved startSimAuth Promise with true")
                             } catch (t: Throwable) {
                                 log("SIM_HOOK startSimAuth promise err: ${t.message}")
                             }
