@@ -38,7 +38,9 @@ import java.io.InputStream
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Collections
 import java.util.TreeMap
+import java.util.WeakHashMap
 import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -61,6 +63,8 @@ class JpwHook : IXposedHookLoadPackage {
     private val extraCapturedHeaders = ConcurrentHashMap<String, String>()
     private val sessionCookies = ConcurrentHashMap<String, String>()
     private val registeredReceivers = ConcurrentHashMap.newKeySet<String>()
+    private val simAuthStatusPromises: MutableSet<Any> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
     private val REACH_URL = "https://jpw.jio.com/lco/api/workorder-maintenance/WorkOrder/UpdateWorkOrder"
     private val WO_URL = "https://jpw.jio.com/lco/api/workorder-inquiry/WorkOrder/GetWorkOrderList"
@@ -137,7 +141,7 @@ class JpwHook : IXposedHookLoadPackage {
                 })
             }
 
-            // 3. getSimAuthStatus(String json, Promise promise) -> false / SA00 / SA01 / SA03 ko true karein
+            // 3. getSimAuthStatus(String json, Promise promise) -> sirf isi call ke promise par false/SA0x ko true karein
             val hookedPromiseClasses = ConcurrentHashMap.newKeySet<Class<*>>()
             reactUtilsClass.declaredMethods.filter { it.name == "getSimAuthStatus" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
@@ -145,21 +149,26 @@ class JpwHook : IXposedHookLoadPackage {
                         val arg0 = p.args.getOrNull(0)
                         val promiseObj = p.args.getOrNull(1)
                         log("SIM_HOOK getSimAuthStatus called -> arg0=$arg0 | promise=${promiseObj?.javaClass?.name}")
-                        if (promiseObj != null && hookedPromiseClasses.add(promiseObj.javaClass)) {
-                            try {
-                                XposedBridge.hookAllMethods(promiseObj.javaClass, "resolve", object : XC_MethodHook() {
-                                    override fun beforeHookedMethod(rp: MethodHookParam) {
-                                        val firstArg = rp.args.firstOrNull() ?: return
-                                        val resVal = firstArg.toString()
-                                        log("SIM_HOOK getSimAuthStatus resolve -> ${resVal.take(160)}")
-                                        if (shouldForceTrueSimAuth(resVal)) {
-                                            rp.args[0] = """{"status" :"true"}"""
-                                            log("SIM_HOOK forced false/error getSimAuthStatus resolve to true")
+                        if (promiseObj != null) {
+                            simAuthStatusPromises.add(promiseObj)
+                            if (hookedPromiseClasses.add(promiseObj.javaClass)) {
+                                try {
+                                    XposedBridge.hookAllMethods(promiseObj.javaClass, "resolve", object : XC_MethodHook() {
+                                        override fun beforeHookedMethod(rp: MethodHookParam) {
+                                            val targetPromise = rp.thisObject ?: return
+                                            if (!simAuthStatusPromises.remove(targetPromise)) return
+                                            val firstArg = rp.args.firstOrNull() ?: return
+                                            val resVal = firstArg.toString()
+                                            log("SIM_HOOK getSimAuthStatus resolve -> ${resVal.take(160)}")
+                                            if (shouldForceTrueSimAuth(resVal)) {
+                                                rp.args[0] = """{"status" :"true"}"""
+                                                log("SIM_HOOK forced false/error getSimAuthStatus resolve to true")
+                                            }
                                         }
-                                    }
-                                })
-                            } catch (t: Throwable) {
-                                log("SIM_HOOK promise hook err: ${t.message}")
+                                    })
+                                } catch (t: Throwable) {
+                                    log("SIM_HOOK promise hook err: ${t.message}")
+                                }
                             }
                         }
                     }
