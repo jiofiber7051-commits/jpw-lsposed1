@@ -378,9 +378,19 @@ class JpwHook : IXposedHookLoadPackage {
                     findWebViews(targetAct.window?.decorView)
                     log("Found WebViews: ${webViews.size}")
                     webViews.forEachIndexed { idx, wv ->
-                        val js = "(function(){try{var ls={};for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);ls[k]=String(localStorage.getItem(k)).slice(0,80);}return JSON.stringify({url:location.href,lsKeys:Object.keys(ls),ls:ls});}catch(e){return 'err:'+e;}})()"
-                        wv.evaluateJavascript(js) { res ->
-                            log("LS[$idx] -> ${res?.take(300)}")
+                        val jsLs = "(function(){try{var ls={};for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);ls[k]=String(localStorage.getItem(k)).slice(0,80);}return JSON.stringify({url:location.href,lsKeys:Object.keys(ls),ls:ls});}catch(e){return 'err:'+e;}})()"
+                        wv.evaluateJavascript(jsLs) { res ->
+                            log("LS[$idx] -> ${res?.take(320)}")
+                        }
+
+                        val jsSs = "(function(){try{var ss={};for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);ss[k]=String(sessionStorage.getItem(k)).slice(0,80);}return JSON.stringify({ssKeys:Object.keys(ss),ss:ss});}catch(e){return 'err:'+e;}})()"
+                        wv.evaluateJavascript(jsSs) { res ->
+                            log("SS[$idx] -> ${res?.take(320)}")
+                        }
+
+                        val jsState = "(function(){try{var winMatch={};Object.getOwnPropertyNames(window).forEach(function(k){if(/sim|auth|session|otp|token|user|wo/i.test(k)){try{var val=window[k];winMatch[k]=typeof val==='function'?'[fn]':String(val).slice(0,60);}catch(e){winMatch[k]='[err]';}}});return JSON.stringify({href:location.href,cookieLen:(document.cookie||'').length,winMatch:winMatch});}catch(e){return 'err:'+e;}})()"
+                        wv.evaluateJavascript(jsState) { res ->
+                            log("WV_STATE[$idx] -> ${res?.take(320)}")
                         }
                     }
                 } catch (t: Throwable) {
@@ -895,8 +905,8 @@ class JpwHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(WebView::class.java, "evaluateJavascript", object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
                     val js = p.args.firstOrNull() as? String ?: return
-                    if (js.contains("workOrder", ignoreCase = true) || js.contains("center", ignoreCase = true) || js.contains("token", ignoreCase = true)) {
-                        log("WebView.evalJS -> ${js.take(120)}")
+                    if (js.contains("workOrder", ignoreCase = true) || js.contains("center", ignoreCase = true) || js.contains("token", ignoreCase = true) || js.contains("sim", ignoreCase = true) || js.contains("auth", ignoreCase = true) || js.contains("session", ignoreCase = true)) {
+                        log("WebView.evalJS -> ${js.take(140)}")
                     }
                 }
             })
