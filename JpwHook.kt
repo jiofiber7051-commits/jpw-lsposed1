@@ -790,7 +790,7 @@ class JpwHook : IXposedHookLoadPackage {
         try { XposedHelpers.findAndHookMethod("com.jio.jpss.utils.CommonUtility", cl, "checkAPKInstallationValidation", Context::class.java, XC_MethodReplacement.returnConstant(false)) } catch (_: Throwable) {}
         try { XposedHelpers.findAndHookMethod("com.jio.jpss.utils.CommonUtility", cl, "checkIfAppCloned", Context::class.java, String::class.java, XC_MethodReplacement.returnConstant(false)) } catch (_: Throwable) {}
         try { XposedHelpers.findAndHookMethod("com.jio.jpss.AppSignatureHelper", cl, "getAppSignatures", XC_MethodReplacement.returnConstant(null)) } catch (_: Throwable) {}
-        try { XposedHelpers.findHookMethod("com.jio.jpss.utils.CommonUtility", cl, "getSigningCertSha256", Context::class.java, XC_MethodReplacement.returnConstant("dba24e5c252891027c96b8d21b1659dad47219f5d4e0be0bd898640509ca380c")) } catch (_: Throwable) {}
+        try { XposedHelpers.findAndHookMethod("com.jio.jpss.utils.CommonUtility", cl, "getSigningCertSha256", Context::class.java, XC_MethodReplacement.returnConstant("dba24e5c252891027c96b8d21b1659dad47219f5d4e0be0bd898640509ca380c")) } catch (_: Throwable) {}
         try { XposedHelpers.findClass("com.jio.jpss.asynctask.ValidateAppCheckAsyncTask", cl).declaredMethods.forEach { if (it.name == "doInBackground" || it.name == "onPostExecute") XposedBridge.hookMethod(it, XC_MethodReplacement.returnConstant(null)) } } catch (_: Throwable) {}
     }
 
