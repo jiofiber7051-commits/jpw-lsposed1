@@ -54,6 +54,26 @@ class JpwHook : IXposedHookLoadPackage {
         private const val TAG = "JpwHook"
         private const val TARGET_PKG = "com.jio.jpss"
         private fun log(s: String) = XposedBridge.log("[$TAG] $s")
+
+        private const val ALERT_BYPASS_JS = """
+            (function(){
+              try {
+                if (!window.__jpwAlertHooked) {
+                  window.__jpwAlertHooked = true;
+                  var origAlert = window.alert;
+                  window.alert = function(msg) {
+                    var s = String(msg || '');
+                    if (s.toLowerCase().indexOf('sim authentication is not completed') !== -1) {
+                      return;
+                    }
+                    if (typeof origAlert === 'function') {
+                      return origAlert.apply(window, arguments);
+                    }
+                  };
+                }
+              } catch(e) {}
+            })();
+        """
     }
 
     private var appContextRef: Context? = null
@@ -156,7 +176,6 @@ class JpwHook : IXposedHookLoadPackage {
             log("Found AndroidReactUtils for SIM Auth hook")
             val hookedPromiseClasses = ConcurrentHashMap.newKeySet<Class<*>>()
 
-            // 1. startSimAuth(String userId, String cliList, Promise promise) -> trigger verifyOtpResponse flow
             reactUtilsClass.declaredMethods.filter { it.name == "startSimAuth" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
@@ -212,7 +231,6 @@ class JpwHook : IXposedHookLoadPackage {
                 })
             }
 
-            // 2. startSMSListener(...) -> block SMS retriever / OTP send
             reactUtilsClass.declaredMethods.filter { it.name == "startSMSListener" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
@@ -222,7 +240,6 @@ class JpwHook : IXposedHookLoadPackage {
                 })
             }
 
-            // 3. getSimAuthStatus(String json, Promise promise) -> sirf isi call ke promise par false/SA0x ko true karein
             reactUtilsClass.declaredMethods.filter { it.name == "getSimAuthStatus" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
@@ -241,7 +258,6 @@ class JpwHook : IXposedHookLoadPackage {
                 })
             }
 
-            // 4. verifyOtpResponse(String response, Context ctx, Promise promise)
             reactUtilsClass.declaredMethods.filter { it.name == "verifyOtpResponse" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
@@ -273,12 +289,30 @@ class JpwHook : IXposedHookLoadPackage {
                         log("Activity resumed: ${activity.javaClass.name}")
                         addFab(activity)
                         ensureBroadcastReceiver(activity.applicationContext)
+                        injectAlertBypassIntoActivityWebViews(activity)
                     }
                 }
             )
             log("Hooked Activity.onResume successfully")
         } catch (t: Throwable) {
             log("Failed to hook Activity.onResume: ${t.message}")
+        }
+    }
+
+    private fun injectAlertBypassIntoActivityWebViews(act: Activity?) {
+        val targetAct = act ?: lastActivityRef ?: return
+        Handler(Looper.getMainLooper()).post {
+            try {
+                fun visit(v: View?) {
+                    if (v == null) return
+                    if (v is WebView) {
+                        v.evaluateJavascript(ALERT_BYPASS_JS, null)
+                    } else if (v is ViewGroup) {
+                        for (i in 0 until v.childCount) visit(v.getChildAt(i))
+                    }
+                }
+                visit(targetAct.window?.decorView)
+            } catch (_: Throwable) {}
         }
     }
 
@@ -378,6 +412,7 @@ class JpwHook : IXposedHookLoadPackage {
                     findWebViews(targetAct.window?.decorView)
                     log("Found WebViews: ${webViews.size}")
                     webViews.forEachIndexed { idx, wv ->
+                        wv.evaluateJavascript(ALERT_BYPASS_JS, null)
                         val jsLs = "(function(){try{var ls={};for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);ls[k]=String(localStorage.getItem(k)).slice(0,80);}return JSON.stringify({url:location.href,lsKeys:Object.keys(ls),ls:ls});}catch(e){return 'err:'+e;}})()"
                         wv.evaluateJavascript(jsLs) { res ->
                             log("LS[$idx] -> ${res?.take(320)}")
@@ -901,10 +936,18 @@ class JpwHook : IXposedHookLoadPackage {
                         log("WebView.loadUrl -> ${u.take(160)}")
                     }
                 }
+
+                override fun afterHookedMethod(p: MethodHookParam) {
+                    val wv = p.thisObject as? WebView ?: return
+                    try {
+                        wv.evaluateJavascript(ALERT_BYPASS_JS, null)
+                    } catch (_: Throwable) {}
+                }
             })
             XposedBridge.hookAllMethods(WebView::class.java, "evaluateJavascript", object : XC_MethodHook() {
                 override fun beforeHookedMethod(p: MethodHookParam) {
                     val js = p.args.firstOrNull() as? String ?: return
+                    if (js.contains("__jpwAlertHooked")) return
                     if (js.contains("workOrder", ignoreCase = true) || js.contains("center", ignoreCase = true) || js.contains("token", ignoreCase = true) || js.contains("sim", ignoreCase = true) || js.contains("auth", ignoreCase = true) || js.contains("session", ignoreCase = true)) {
                         log("WebView.evalJS -> ${js.take(140)}")
                     }
