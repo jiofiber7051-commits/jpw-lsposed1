@@ -65,6 +65,8 @@ class JpwHook : IXposedHookLoadPackage {
     private val registeredReceivers = ConcurrentHashMap.newKeySet<String>()
     private val simAuthStatusPromises: MutableSet<Any> =
         Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
+    private val verifyOtpPromises: MutableSet<Any> =
+        Collections.synchronizedSet(Collections.newSetFromMap(WeakHashMap()))
 
     private val REACH_URL = "https://jpw.jio.com/lco/api/workorder-maintenance/WorkOrder/UpdateWorkOrder"
     private val WO_URL = "https://jpw.jio.com/lco/api/workorder-inquiry/WorkOrder/GetWorkOrderList"
@@ -121,10 +123,38 @@ class JpwHook : IXposedHookLoadPackage {
         }
     }
 
+    private fun attachPromiseResolveHook(promiseObj: Any, hookedClasses: MutableSet<Class<*>>) {
+        if (!hookedClasses.add(promiseObj.javaClass)) return
+        try {
+            XposedBridge.hookAllMethods(promiseObj.javaClass, "resolve", object : XC_MethodHook() {
+                override fun beforeHookedMethod(rp: MethodHookParam) {
+                    val targetPromise = rp.thisObject ?: return
+                    val firstArg = rp.args.firstOrNull()
+                    val resVal = firstArg?.toString() ?: "null"
+
+                    if (verifyOtpPromises.remove(targetPromise)) {
+                        log("SIM_HOOK verifyOtpResponse PROMISE RESOLVE -> ${resVal.take(180)}")
+                    }
+
+                    if (simAuthStatusPromises.remove(targetPromise)) {
+                        log("SIM_HOOK getSimAuthStatus PROMISE RESOLVE orig -> ${resVal.take(180)}")
+                        if (firstArg != null && shouldForceTrueSimAuth(resVal)) {
+                            rp.args[0] = """{"status" :"true"}"""
+                            log("SIM_HOOK forced false/error getSimAuthStatus resolve to true")
+                        }
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            log("SIM_HOOK promise hook err: ${t.message}")
+        }
+    }
+
     private fun hookSimAuthReactBridge(cl: ClassLoader) {
         try {
             val reactUtilsClass = XposedHelpers.findClass("com.jio.jpss.AndroidReactUtils", cl)
             log("Found AndroidReactUtils for SIM Auth hook")
+            val hookedPromiseClasses = ConcurrentHashMap.newKeySet<Class<*>>()
 
             // 1. startSimAuth(String userId, String cliList, Promise promise) -> trigger verifyOtpResponse flow
             reactUtilsClass.declaredMethods.filter { it.name == "startSimAuth" }.forEach { m ->
@@ -134,6 +164,11 @@ class JpwHook : IXposedHookLoadPackage {
                         val cliList = p.args.getOrNull(1)?.toString() ?: ""
                         val promiseObj = p.args.getOrNull(2)
                         log("SIM_HOOK intercepted startSimAuth -> userId=$userId | cliList=$cliList")
+
+                        if (promiseObj != null) {
+                            verifyOtpPromises.add(promiseObj)
+                            attachPromiseResolveHook(promiseObj, hookedPromiseClasses)
+                        }
 
                         val ctx = resolveContextForSimAuth(p.thisObject)
                         if (ctx != null && userId.isNotEmpty()) {
@@ -188,35 +223,20 @@ class JpwHook : IXposedHookLoadPackage {
             }
 
             // 3. getSimAuthStatus(String json, Promise promise) -> sirf isi call ke promise par false/SA0x ko true karein
-            val hookedPromiseClasses = ConcurrentHashMap.newKeySet<Class<*>>()
             reactUtilsClass.declaredMethods.filter { it.name == "getSimAuthStatus" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
                         val arg0 = p.args.getOrNull(0)
                         val promiseObj = p.args.getOrNull(1)
-                        log("SIM_HOOK getSimAuthStatus called -> arg0=$arg0 | promise=${promiseObj?.javaClass?.name}")
+                        log("SIM_HOOK getSimAuthStatus ENTRY -> arg0=$arg0 | promise=${promiseObj?.javaClass?.name}")
                         if (promiseObj != null) {
                             simAuthStatusPromises.add(promiseObj)
-                            if (hookedPromiseClasses.add(promiseObj.javaClass)) {
-                                try {
-                                    XposedBridge.hookAllMethods(promiseObj.javaClass, "resolve", object : XC_MethodHook() {
-                                        override fun beforeHookedMethod(rp: MethodHookParam) {
-                                            val targetPromise = rp.thisObject ?: return
-                                            if (!simAuthStatusPromises.remove(targetPromise)) return
-                                            val firstArg = rp.args.firstOrNull() ?: return
-                                            val resVal = firstArg.toString()
-                                            log("SIM_HOOK getSimAuthStatus resolve -> ${resVal.take(160)}")
-                                            if (shouldForceTrueSimAuth(resVal)) {
-                                                rp.args[0] = """{"status" :"true"}"""
-                                                log("SIM_HOOK forced false/error getSimAuthStatus resolve to true")
-                                            }
-                                        }
-                                    })
-                                } catch (t: Throwable) {
-                                    log("SIM_HOOK promise hook err: ${t.message}")
-                                }
-                            }
+                            attachPromiseResolveHook(promiseObj, hookedPromiseClasses)
                         }
+                    }
+
+                    override fun afterHookedMethod(p: MethodHookParam) {
+                        log("SIM_HOOK getSimAuthStatus EXIT")
                     }
                 })
             }
@@ -226,7 +246,12 @@ class JpwHook : IXposedHookLoadPackage {
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
                         val rawResp = p.args.getOrNull(0)?.toString() ?: ""
+                        val promiseObj = p.args.getOrNull(2)
                         log("SIM_HOOK verifyOtpResponse -> ${rawResp.take(200)}")
+                        if (promiseObj != null) {
+                            verifyOtpPromises.add(promiseObj)
+                            attachPromiseResolveHook(promiseObj, hookedPromiseClasses)
+                        }
                     }
                 })
             }
@@ -765,7 +790,7 @@ class JpwHook : IXposedHookLoadPackage {
         try { XposedHelpers.findAndHookMethod("com.jio.jpss.utils.CommonUtility", cl, "checkAPKInstallationValidation", Context::class.java, XC_MethodReplacement.returnConstant(false)) } catch (_: Throwable) {}
         try { XposedHelpers.findAndHookMethod("com.jio.jpss.utils.CommonUtility", cl, "checkIfAppCloned", Context::class.java, String::class.java, XC_MethodReplacement.returnConstant(false)) } catch (_: Throwable) {}
         try { XposedHelpers.findAndHookMethod("com.jio.jpss.AppSignatureHelper", cl, "getAppSignatures", XC_MethodReplacement.returnConstant(null)) } catch (_: Throwable) {}
-        try { XposedHelpers.findAndHookMethod("com.jio.jpss.utils.CommonUtility", cl, "getSigningCertSha256", Context::class.java, XC_MethodReplacement.returnConstant("dba24e5c252891027c96b8d21b1659dad47219f5d4e0be0bd898640509ca380c")) } catch (_: Throwable) {}
+        try { XposedHelpers.findHookMethod("com.jio.jpss.utils.CommonUtility", cl, "getSigningCertSha256", Context::class.java, XC_MethodReplacement.returnConstant("dba24e5c252891027c96b8d21b1659dad47219f5d4e0be0bd898640509ca380c")) } catch (_: Throwable) {}
         try { XposedHelpers.findClass("com.jio.jpss.asynctask.ValidateAppCheckAsyncTask", cl).declaredMethods.forEach { if (it.name == "doInBackground" || it.name == "onPostExecute") XposedBridge.hookMethod(it, XC_MethodReplacement.returnConstant(null)) } } catch (_: Throwable) {}
     }
 
