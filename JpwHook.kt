@@ -74,6 +74,18 @@ class JpwHook : IXposedHookLoadPackage {
                     }
                   };
                 }
+                window.__jpwDumpAuth = function() {
+                  var items = {};
+                  for (var i = 0; i < sessionStorage.length; i++) {
+                    var k = sessionStorage.key(i);
+                    var v = String(sessionStorage.getItem(k));
+                    items[k] = v.length > 200 ? ('[len=' + v.length + ']') : v;
+                  }
+                  return JSON.stringify({
+                    href: location.href,
+                    ss: items
+                  });
+                };
               } catch(e) {}
             })();
         """
@@ -493,24 +505,14 @@ class JpwHook : IXposedHookLoadPackage {
                     log("Found WebViews: ${webViews.size}")
                     webViews.forEachIndexed { idx, wv ->
                         wv.evaluateJavascript(ALERT_BYPASS_JS, null)
-                        val jsLs = "(function(){try{var ls={};for(var i=0;i<localStorage.length;i++){var k=localStorage.key(i);ls[k]=String(localStorage.getItem(k)).slice(0,80);}return JSON.stringify({url:location.href,lsKeys:Object.keys(ls),ls:ls});}catch(e){return 'err:'+e;}})()"
-                        wv.evaluateJavascript(jsLs) { res ->
-                            log("LS[$idx] -> ${res?.take(320)}")
-                        }
-
-                        val jsSs = "(function(){try{var out=[];for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);var v=String(sessionStorage.getItem(k));for(var o=0;o<v.length;o+=220){out.push(k+'['+o+']='+v.slice(o,o+220));}}return JSON.stringify({url:location.href,entries:out});}catch(e){return 'err:'+e;}})()"
+                        val jsSs = "(function(){try{var ss={};for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);var v=String(sessionStorage.getItem(k));ss[k]=v.length>200?('[len='+v.length+']'):v;}return JSON.stringify({url:location.href,ss:ss});}catch(e){return 'err:'+e;}})()"
                         wv.evaluateJavascript(jsSs) { res ->
                             val clean = (res ?: "").replace("\\\"", "\"").replace("\\\\", "\\")
-                            log("SS_VAL[$idx] -> $clean")
-                        }
-
-                        val jsState = "(function(){try{var winMatch={};Object.getOwnPropertyNames(window).forEach(function(k){if(/sim|auth|session|otp|token|user|wo/i.test(k)){try{var val=window[k];winMatch[k]=typeof val==='function'?'[fn]':String(val).slice(0,60);}catch(e){winMatch[k]='[err]';}}});return JSON.stringify({href:location.href,cookieLen:(document.cookie||'').length,winMatch:winMatch});}catch(e){return 'err:'+e;}})()"
-                        wv.evaluateJavascript(jsState) { res ->
-                            log("WV_STATE[$idx] -> ${res?.take(320)}")
+                            log("SS_AUTH[$idx] -> $clean")
                         }
                     }
                 } catch (t: Throwable) {
-                    log("WebView LS dump err: ${t.message}")
+                    log("WebView SS dump err: ${t.message}")
                 }
             }
         }
