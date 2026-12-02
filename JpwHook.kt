@@ -59,22 +59,32 @@ class JpwHook : IXposedHookLoadPackage {
         private const val ALERT_BYPASS_JS = """
             (function(){
               try {
+                function isSimAuthMsg(txt) {
+                  var low = String(txt || '').toLowerCase();
+                  return low.indexOf('sim authentication is not completed') !== -1 ||
+                         low.indexOf('sim authentication') !== -1 ||
+                         low.indexOf('ls05') !== -1;
+                }
+
                 if (!window.__jpwAlertHooked) {
                   window.__jpwAlertHooked = true;
                   var origAlert = window.alert;
                   window.alert = function(msg) {
-                    var s = String(msg || '');
-                    var low = s.toLowerCase();
-                    if (low.indexOf('sim authentication is not completed') !== -1 ||
-                        low.indexOf('ls05') !== -1 ||
-                        low.indexOf('please use latest version') !== -1) {
-                      return;
-                    }
+                    if (isSimAuthMsg(msg)) return;
                     if (typeof origAlert === 'function') {
                       return origAlert.apply(window, arguments);
                     }
                   };
+                  var origConfirm = window.confirm;
+                  window.confirm = function(msg) {
+                    if (isSimAuthMsg(msg)) return true;
+                    if (typeof origConfirm === 'function') {
+                      return origConfirm.apply(window, arguments);
+                    }
+                    return true;
+                  };
                 }
+
                 function forceSimTrue(store) {
                   if (!store) return;
                   try { store.setItem('IsSimAuthenticationEnabled', 'true'); } catch(e) {}
@@ -91,6 +101,44 @@ class JpwHook : IXposedHookLoadPackage {
                 }
                 forceSimTrue(window.sessionStorage);
                 forceSimTrue(window.localStorage);
+
+                function hideSimDomModal() {
+                  try {
+                    var body = document.body;
+                    if (!body) return;
+                    var nodes = body.querySelectorAll('div, section, dialog, [role="dialog"], .modal, [class*="modal"], [class*="alert"], [class*="popup"]');
+                    for (var i = 0; i < nodes.length; i++) {
+                      var el = nodes[i];
+                      var t = (el.innerText || el.textContent || '');
+                      if (t.length > 0 && t.length < 600 && isSimAuthMsg(t)) {
+                        var target = el;
+                        var p = el.parentElement;
+                        for (var hop = 0; hop < 4 && p && p !== body; hop++) {
+                          var rect = p.getBoundingClientRect ? p.getBoundingClientRect() : null;
+                          if (rect && rect.width >= window.innerWidth * 0.75 && rect.height >= window.innerHeight * 0.5) {
+                            target = p;
+                            break;
+                          }
+                          p = p.parentElement;
+                        }
+                        target.style.setProperty('display', 'none', 'important');
+                        target.style.setProperty('visibility', 'hidden', 'important');
+                      }
+                    }
+                  } catch(e) {}
+                }
+
+                hideSimDomModal();
+                if (!window.__jpwDomObserver && document.documentElement) {
+                  window.__jpwDomObserver = new MutationObserver(function() {
+                    forceSimTrue(window.sessionStorage);
+                    hideSimDomModal();
+                  });
+                  window.__jpwDomObserver.observe(document.documentElement, {
+                    childList: true,
+                    subtree: true
+                  });
+                }
               } catch(e) {}
             })();
         """
@@ -127,12 +175,115 @@ class JpwHook : IXposedHookLoadPackage {
         bypassRootBeer(cl)
         bypassAppSecurityModule(cl)
         hookSimAuthReactBridge(cl)
+        hookPhotoValidationBypass(cl)
         hookVerifyOtpTask(cl)
         hookAnyActivityResume(cl)
         hookNativeDialogsAndToasts()
         bypassSimVerification(cl)
         bypassSignatureAndIntegrity(cl)
         hookHttpCookieCapture(cl)
+    }
+
+    private fun sanitizePhotoJsonRecursive(node: Any?) {
+        when (node) {
+            is JSONObject -> {
+                if (node.has("ImageDetectionEnabled")) node.put("ImageDetectionEnabled", false)
+                if (node.has("MoireDetection")) node.put("MoireDetection", false)
+                if (node.has("DisableGalleryUpload")) node.put("DisableGalleryUpload", false)
+                if (node.has("IsPhotoMandatory")) node.put("IsPhotoMandatory", false)
+                if (node.has("photoOfPhotoEnabled")) node.put("photoOfPhotoEnabled", false)
+                if (node.has("torchProbeEnabled")) node.put("torchProbeEnabled", false)
+                if (node.has("parallaxCheckEnabled")) node.put("parallaxCheckEnabled", false)
+                if (node.has("spoofDetectionEnabled")) node.put("spoofDetectionEnabled", false)
+                if (node.has("enabled")) node.put("enabled", false)
+                val cfg = node.optJSONObject("ImageDetectionConfig")
+                if (cfg != null) {
+                    cfg.put("conditions", JSONArray())
+                    cfg.put("blackListedLabels", JSONArray())
+                    cfg.put("blackListedConfig", JSONArray())
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val k = keys.next()
+                    sanitizePhotoJsonRecursive(node.opt(k))
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    sanitizePhotoJsonRecursive(node.opt(i))
+                }
+            }
+        }
+    }
+
+    private fun hookPhotoValidationBypass(cl: ClassLoader) {
+        try {
+            val dataClass = XposedHelpers.findClass("com.jio.jpss.model.Data", cl)
+            for (mName in listOf(
+                "getImageDetectionEnabled",
+                "getMoireDetection",
+                "getPhotoOfPhotoEnabled",
+                "getTorchProbeEnabled",
+                "getParallaxCheckEnabled",
+                "getDisableGalleryUpload"
+            )) {
+                try {
+                    XposedBridge.hookAllMethods(dataClass, mName, XC_MethodReplacement.returnConstant(false))
+                } catch (_: Throwable) {}
+            }
+            log("PHOTO_HOOK hooked Data boolean getters to false")
+        } catch (_: Throwable) {}
+
+        try {
+            val antiSpoofCfg = XposedHelpers.findClass("com.jio.jpss.AntiSpoofConfig", cl)
+            for (mName in listOf(
+                "getEnabled",
+                "getTorchProbeEnabled",
+                "getPhotoOfPhotoEnabled",
+                "getPhotoOfPhotoFailClosed",
+                "getMoireRequiresBorder"
+            )) {
+                try {
+                    XposedBridge.hookAllMethods(antiSpoofCfg, mName, XC_MethodReplacement.returnConstant(false))
+                } catch (_: Throwable) {}
+            }
+            log("PHOTO_HOOK hooked AntiSpoofConfig getters to false")
+        } catch (_: Throwable) {}
+
+        try {
+            val reactUtilsClass = XposedHelpers.findClass("com.jio.jpss.AndroidReactUtils", cl)
+            XposedBridge.hookAllMethods(reactUtilsClass, "imageFileChooser", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    val rawReq = p.args.getOrNull(0)?.toString()
+                    if (!rawReq.isNullOrEmpty()) {
+                        try {
+                            val obj = JSONObject(rawReq)
+                            sanitizePhotoJsonRecursive(obj)
+                            p.args[0] = obj.toString()
+                            log("PHOTO_HOOK sanitized all photo fields in imageFileChooser JSON")
+                        } catch (_: Throwable) {}
+                    }
+                }
+            })
+
+            XposedBridge.hookAllMethods(reactUtilsClass, "onImageReceivedFromCamera", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    val intent = p.args.getOrNull(0) as? Intent ?: return
+                    try {
+                        val labels = intent.getStringArrayListExtra("labels")
+                        if (labels == null || labels.isEmpty()) {
+                            intent.putStringArrayListExtra("labels", arrayListOf("OK"))
+                        }
+                        val conf = intent.getStringArrayListExtra("confidence")
+                        if (conf == null || conf.isEmpty()) {
+                            intent.putStringArrayListExtra("confidence", arrayListOf("100"))
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+        } catch (t: Throwable) {
+            log("PHOTO_HOOK bridge err: ${t.message}")
+        }
     }
 
     private fun shouldSuppressMessage(text: String): Boolean {
@@ -1065,7 +1216,7 @@ class JpwHook : IXposedHookLoadPackage {
                     val js = p.args.firstOrNull() as? String ?: return
                     if (js.contains("__jpwAlertHooked")) return
                     if (js.contains("workOrder", ignoreCase = true) || js.contains("center", ignoreCase = true) || js.contains("token", ignoreCase = true) || js.contains("sim", ignoreCase = true) || js.contains("auth", ignoreCase = true) || js.contains("session", ignoreCase = true)) {
-                        log("WebView.evalJS -> ${js.take(140)}")
+                        log("WebView.evalJS -> ${js.take(220)}")
                     }
                 }
             })
