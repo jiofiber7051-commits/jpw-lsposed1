@@ -53,6 +53,7 @@ class JpwHook : IXposedHookLoadPackage {
     companion object {
         private const val TAG = "JpwHook"
         private const val TARGET_PKG = "com.jio.jpss"
+        private const val TRUE_SIM_JSON = """{"status" :"true"}"""
         private fun log(s: String) = XposedBridge.log("[$TAG] $s")
 
         private const val ALERT_BYPASS_JS = """
@@ -90,18 +91,6 @@ class JpwHook : IXposedHookLoadPackage {
                 }
                 forceSimTrue(window.sessionStorage);
                 forceSimTrue(window.localStorage);
-                try {
-                  Object.getOwnPropertyNames(window).forEach(function(wk) {
-                    if (/issimauthentication|simauth|sim_auth|isauthenticated|simverified/i.test(wk)) {
-                      try {
-                        var cur = window[wk];
-                        if (cur === false || cur === 'false' || cur === 0 || cur === null || cur === undefined) {
-                          window[wk] = true;
-                        }
-                      } catch(e) {}
-                    }
-                  });
-                } catch(e) {}
               } catch(e) {}
             })();
         """
@@ -138,38 +127,12 @@ class JpwHook : IXposedHookLoadPackage {
         bypassRootBeer(cl)
         bypassAppSecurityModule(cl)
         hookSimAuthReactBridge(cl)
-        hookReactDeviceEventEmitter(cl)
         hookVerifyOtpTask(cl)
         hookAnyActivityResume(cl)
         hookNativeDialogsAndToasts()
         bypassSimVerification(cl)
         bypassSignatureAndIntegrity(cl)
         hookHttpCookieCapture(cl)
-    }
-
-    private fun hookReactDeviceEventEmitter(cl: ClassLoader) {
-        try {
-            val emitterClass = XposedHelpers.findClass(
-                "com.facebook.react.modules.core.DeviceEventManagerModule\$RCTDeviceEventEmitter",
-                cl
-            )
-            XposedBridge.hookAllMethods(emitterClass, "emit", object : XC_MethodHook() {
-                override fun beforeHookedMethod(p: MethodHookParam) {
-                    val eventName = p.args.getOrNull(0)?.toString() ?: ""
-                    val payload = p.args.getOrNull(1)?.toString() ?: ""
-                    if (eventName.contains("sim", ignoreCase = true) ||
-                        eventName.contains("auth", ignoreCase = true) ||
-                        eventName.contains("otp", ignoreCase = true) ||
-                        payload.contains("sim", ignoreCase = true) ||
-                        payload.contains("auth", ignoreCase = true)
-                    ) {
-                        log("RN_EVENT emit -> name='$eventName' | data='${payload.take(180)}'")
-                    }
-                }
-            })
-        } catch (t: Throwable) {
-            log("RCTDeviceEventEmitter hook err: ${t.message}")
-        }
     }
 
     private fun shouldSuppressMessage(text: String): Boolean {
@@ -185,6 +148,23 @@ class JpwHook : IXposedHookLoadPackage {
             val flagClass = XposedHelpers.findClass("com.jio.jpss.utils.Constant\$Flag", cl)
             XposedHelpers.setStaticBooleanField(flagClass, "FLAG_WEBSERVICE_CALL_IN_PROGRESS", false)
         } catch (_: Throwable) {}
+    }
+
+    private fun syncTechnicianIdPrefs(instance: Any, ctx: Context?, userId: String) {
+        if (ctx == null || userId.isEmpty()) return
+        try {
+            val commonUtil = XposedHelpers.getObjectField(instance, "commonUtility")
+            if (commonUtil != null) {
+                try {
+                    XposedHelpers.callMethod(commonUtil, "setTechnicianIDToSharedPrefrences", ctx, userId)
+                } catch (_: Throwable) {}
+                try {
+                    XposedHelpers.callMethod(commonUtil, "setTechnicianIDAFterOtpToSharedPrefrences", ctx, userId)
+                } catch (_: Throwable) {}
+            }
+        } catch (t: Throwable) {
+            log("SIM_HOOK syncTechId err: ${t.message}")
+        }
     }
 
     private fun hookVerifyOtpTask(cl: ClassLoader) {
@@ -245,20 +225,6 @@ class JpwHook : IXposedHookLoadPackage {
         }
     }
 
-    private fun isFalseSimAuthStatus(resVal: String): Boolean {
-        if (resVal.isEmpty()) return false
-        return resVal.contains("\"status\"") &&
-            (resVal.contains("\"status\" :\"false\"") || resVal.contains("\"status\":\"false\""))
-    }
-
-    private fun shouldForceTrueSimAuth(resVal: String): Boolean {
-        val trimmed = resVal.trim()
-        if (trimmed.equals("false", ignoreCase = true)) return true
-        if (isFalseSimAuthStatus(trimmed)) return true
-        return trimmed.contains("\"errorCode\"") &&
-            (trimmed.contains("\"SA00\"") || trimmed.contains("\"SA01\"") || trimmed.contains("\"SA03\""))
-    }
-
     private fun resolveContextForSimAuth(instance: Any): Context? {
         return try {
             val reactCtx = XposedHelpers.getObjectField(instance, "reactContext") as? Context
@@ -288,11 +254,11 @@ class JpwHook : IXposedHookLoadPackage {
                         log("SIM_HOOK verifyOtpResponse PROMISE RESOLVE -> ${resVal.take(180)}")
                     }
 
-                    if (simAuthStatusPromises.remove(targetPromise)) {
+                    if (simAuthStatusPromises.contains(targetPromise)) {
                         log("SIM_HOOK getSimAuthStatus PROMISE RESOLVE orig -> ${resVal.take(180)}")
-                        if (firstArg != null && shouldForceTrueSimAuth(resVal)) {
-                            rp.args[0] = """{"status" :"true"}"""
-                            log("SIM_HOOK forced false/error getSimAuthStatus resolve to true")
+                        if (rp.args.isNotEmpty()) {
+                            rp.args[0] = TRUE_SIM_JSON
+                            log("SIM_HOOK forced getSimAuthStatus resolve to true")
                         }
                     }
                 }
@@ -323,16 +289,7 @@ class JpwHook : IXposedHookLoadPackage {
                         }
 
                         val ctx = resolveContextForSimAuth(p.thisObject)
-                        if (ctx != null && userId.isNotEmpty()) {
-                            try {
-                                val commonUtil = XposedHelpers.getObjectField(p.thisObject, "commonUtility")
-                                if (commonUtil != null) {
-                                    XposedHelpers.callMethod(commonUtil, "setTechnicianIDToSharedPrefrences", ctx, userId)
-                                }
-                            } catch (t: Throwable) {
-                                log("SIM_HOOK setTechId err: ${t.message}")
-                            }
-                        }
+                        syncTechnicianIdPrefs(p.thisObject, ctx, userId)
 
                         var invokedVerifyOtp = false
                         if (ctx != null && promiseObj != null) {
@@ -353,7 +310,7 @@ class JpwHook : IXposedHookLoadPackage {
 
                         if (!invokedVerifyOtp && promiseObj != null) {
                             try {
-                                XposedHelpers.callMethod(promiseObj, "resolve", """{"status" :"true"}""")
+                                XposedHelpers.callMethod(promiseObj, "resolve", TRUE_SIM_JSON)
                                 log("SIM_HOOK fallback resolved startSimAuth Promise with true")
                             } catch (t: Throwable) {
                                 log("SIM_HOOK startSimAuth promise err: ${t.message}")
@@ -376,9 +333,18 @@ class JpwHook : IXposedHookLoadPackage {
             reactUtilsClass.declaredMethods.filter { it.name == "getSimAuthStatus" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
-                        val arg0 = p.args.getOrNull(0)
+                        val rawArg = p.args.getOrNull(0)?.toString() ?: ""
                         val promiseObj = p.args.getOrNull(1)
-                        log("SIM_HOOK getSimAuthStatus ENTRY -> arg0=$arg0 | promise=${promiseObj?.javaClass?.name}")
+                        log("SIM_HOOK getSimAuthStatus ENTRY -> arg0=$rawArg | promise=${promiseObj?.javaClass?.name}")
+
+                        val ctx = resolveContextForSimAuth(p.thisObject)
+                        if (rawArg.isNotEmpty()) {
+                            try {
+                                val uid = JSONObject(rawArg).optString("userId", "")
+                                if (uid.isNotEmpty()) syncTechnicianIdPrefs(p.thisObject, ctx, uid)
+                            } catch (_: Throwable) {}
+                        }
+
                         if (promiseObj != null) {
                             simAuthStatusPromises.add(promiseObj)
                             attachPromiseResolveHook(promiseObj, hookedPromiseClasses)
@@ -386,6 +352,13 @@ class JpwHook : IXposedHookLoadPackage {
                     }
 
                     override fun afterHookedMethod(p: MethodHookParam) {
+                        val promiseObj = p.args.getOrNull(1)
+                        if (promiseObj != null) {
+                            try {
+                                XposedHelpers.callMethod(promiseObj, "resolve", TRUE_SIM_JSON)
+                                log("SIM_HOOK getSimAuthStatus afterHookedMethod resolved true")
+                            } catch (_: Throwable) {}
+                        }
                         log("SIM_HOOK getSimAuthStatus EXIT")
                     }
                 })
@@ -396,8 +369,20 @@ class JpwHook : IXposedHookLoadPackage {
                     override fun beforeHookedMethod(p: MethodHookParam) {
                         clearWebserviceFlag(cl)
                         val rawResp = p.args.getOrNull(0)?.toString() ?: ""
+                        val ctx = (p.args.getOrNull(1) as? Context) ?: resolveContextForSimAuth(p.thisObject)
                         val promiseObj = p.args.getOrNull(2)
                         log("SIM_HOOK verifyOtpResponse -> ${rawResp.take(200)}")
+
+                        if (ctx != null) {
+                            try {
+                                val commonUtil = XposedHelpers.getObjectField(p.thisObject, "commonUtility")
+                                val tid = if (commonUtil != null) {
+                                    XposedHelpers.callMethod(commonUtil, "getTechnicianIDSharedPrefrences", ctx)?.toString() ?: ""
+                                } else ""
+                                if (tid.isNotEmpty()) syncTechnicianIdPrefs(p.thisObject, ctx, tid)
+                            } catch (_: Throwable) {}
+                        }
+
                         if (promiseObj != null) {
                             verifyOtpPromises.add(promiseObj)
                             attachPromiseResolveHook(promiseObj, hookedPromiseClasses)
