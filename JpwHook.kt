@@ -63,7 +63,10 @@ class JpwHook : IXposedHookLoadPackage {
                   var origAlert = window.alert;
                   window.alert = function(msg) {
                     var s = String(msg || '');
-                    if (s.toLowerCase().indexOf('sim authentication is not completed') !== -1) {
+                    var low = s.toLowerCase();
+                    if (low.indexOf('sim authentication is not completed') !== -1 ||
+                        low.indexOf('ls05') !== -1 ||
+                        low.indexOf('please use latest version') !== -1) {
                       return;
                     }
                     if (typeof origAlert === 'function') {
@@ -107,10 +110,85 @@ class JpwHook : IXposedHookLoadPackage {
         bypassRootBeer(cl)
         bypassAppSecurityModule(cl)
         hookSimAuthReactBridge(cl)
+        hookVerifyOtpTask(cl)
         hookAnyActivityResume(cl)
+        hookNativeDialogsAndToasts()
         bypassSimVerification(cl)
         bypassSignatureAndIntegrity(cl)
         hookHttpCookieCapture(cl)
+    }
+
+    private fun shouldSuppressMessage(text: String): Boolean {
+        if (text.isEmpty()) return false
+        return text.contains("SIM authentication is not completed", ignoreCase = true) ||
+            text.contains("SIM authentication", ignoreCase = true) ||
+            text.contains("LS05", ignoreCase = true) ||
+            text.contains("Please use latest version", ignoreCase = true)
+    }
+
+    private fun clearWebserviceFlag(cl: ClassLoader) {
+        try {
+            val flagClass = XposedHelpers.findClass("com.jio.jpss.utils.Constant\$Flag", cl)
+            XposedHelpers.setStaticBooleanField(flagClass, "FLAG_WEBSERVICE_CALL_IN_PROGRESS", false)
+        } catch (_: Throwable) {}
+    }
+
+    private fun hookVerifyOtpTask(cl: ClassLoader) {
+        try {
+            val verifyOtpClass = XposedHelpers.findClass("com.jio.jpss.asynctask.VerifyOtp", cl)
+            XposedBridge.hookAllMethods(verifyOtpClass, "onPostExecute", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    val raw = p.args.firstOrNull()?.toString() ?: ""
+                    log("SIM_HOOK VerifyOtp.onPostExecute -> ${raw.take(200)}")
+                }
+            })
+        } catch (t: Throwable) {
+            log("VerifyOtp hook err: ${t.message}")
+        }
+    }
+
+    private fun hookNativeDialogsAndToasts() {
+        try {
+            XposedBridge.hookAllMethods(AlertDialog.Builder::class.java, "show", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    try {
+                        val builder = p.thisObject ?: return
+                        val title = try { XposedHelpers.getObjectField(builder, "mTitle")?.toString() ?: "" } catch (_: Throwable) { "" }
+                        val msg = try { XposedHelpers.getObjectField(builder, "mMessage")?.toString() ?: "" } catch (_: Throwable) { "" }
+                        if (shouldSuppressMessage(title) || shouldSuppressMessage(msg)) {
+                            log("BLOCKED native AlertDialog.show -> title='$title' | msg='$msg'")
+                            p.result = null
+                        } else if (msg.isNotEmpty() || title.isNotEmpty()) {
+                            log("AlertDialog.show -> title='$title' | msg='${msg.take(120)}'")
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+        } catch (t: Throwable) {
+            log("AlertDialog hook err: ${t.message}")
+        }
+
+        try {
+            XposedBridge.hookAllMethods(Toast::class.java, "show", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    try {
+                        val toast = p.thisObject as? Toast ?: return
+                        val txt = try {
+                            val tv = toast.view?.findViewById<android.widget.TextView>(android.R.id.message)
+                            tv?.text?.toString() ?: ""
+                        } catch (_: Throwable) { "" }
+                        if (shouldSuppressMessage(txt)) {
+                            log("BLOCKED Toast.show -> '$txt'")
+                            p.result = null
+                        } else if (txt.isNotEmpty()) {
+                            log("Toast.show -> '${txt.take(120)}'")
+                        }
+                    } catch (_: Throwable) {}
+                }
+            })
+        } catch (t: Throwable) {
+            log("Toast hook err: ${t.message}")
+        }
     }
 
     private fun isFalseSimAuthStatus(resVal: String): Boolean {
@@ -179,6 +257,7 @@ class JpwHook : IXposedHookLoadPackage {
             reactUtilsClass.declaredMethods.filter { it.name == "startSimAuth" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
+                        clearWebserviceFlag(cl)
                         val userId = p.args.getOrNull(0)?.toString() ?: ""
                         val cliList = p.args.getOrNull(1)?.toString() ?: ""
                         val promiseObj = p.args.getOrNull(2)
@@ -261,6 +340,7 @@ class JpwHook : IXposedHookLoadPackage {
             reactUtilsClass.declaredMethods.filter { it.name == "verifyOtpResponse" }.forEach { m ->
                 XposedBridge.hookMethod(m, object : XC_MethodHook() {
                     override fun beforeHookedMethod(p: MethodHookParam) {
+                        clearWebserviceFlag(cl)
                         val rawResp = p.args.getOrNull(0)?.toString() ?: ""
                         val promiseObj = p.args.getOrNull(2)
                         log("SIM_HOOK verifyOtpResponse -> ${rawResp.take(200)}")
@@ -418,9 +498,10 @@ class JpwHook : IXposedHookLoadPackage {
                             log("LS[$idx] -> ${res?.take(320)}")
                         }
 
-                        val jsSs = "(function(){try{var ss={};for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);ss[k]=String(sessionStorage.getItem(k)).slice(0,80);}return JSON.stringify({ssKeys:Object.keys(ss),ss:ss});}catch(e){return 'err:'+e;}})()"
+                        val jsSs = "(function(){try{var out=[];for(var i=0;i<sessionStorage.length;i++){var k=sessionStorage.key(i);var v=String(sessionStorage.getItem(k));for(var o=0;o<v.length;o+=220){out.push(k+'['+o+']='+v.slice(o,o+220));}}return JSON.stringify({url:location.href,entries:out});}catch(e){return 'err:'+e;}})()"
                         wv.evaluateJavascript(jsSs) { res ->
-                            log("SS[$idx] -> ${res?.take(320)}")
+                            val clean = (res ?: "").replace("\\\"", "\"").replace("\\\\", "\\")
+                            log("SS_VAL[$idx] -> $clean")
                         }
 
                         val jsState = "(function(){try{var winMatch={};Object.getOwnPropertyNames(window).forEach(function(k){if(/sim|auth|session|otp|token|user|wo/i.test(k)){try{var val=window[k];winMatch[k]=typeof val==='function'?'[fn]':String(val).slice(0,60);}catch(e){winMatch[k]='[err]';}}});return JSON.stringify({href:location.href,cookieLen:(document.cookie||'').length,winMatch:winMatch});}catch(e){return 'err:'+e;}})()"
@@ -859,8 +940,10 @@ class JpwHook : IXposedHookLoadPackage {
                         if (urlStr.contains("jpw.jio.com")) {
                             log("URL.openConnection -> $urlStr")
                         }
-                        if (urlStr.contains("SendSMSForSimAuth", ignoreCase = true)) {
-                            log("SIM_HOOK intercepted SendSMSForSimAuth connection")
+                        if (urlStr.contains("SendSMSForSimAuth", ignoreCase = true) ||
+                            urlStr.contains("ValidateSMSForSimAuth", ignoreCase = true)
+                        ) {
+                            log("SIM_HOOK intercepted SIM auth endpoint: $urlStr")
                         }
                     } catch (t: Throwable) {
                         log("openConnection log err: ${t.message}")
@@ -874,6 +957,10 @@ class JpwHook : IXposedHookLoadPackage {
                         val fakeJson = """{"IsSuccessful":true,"RequestID":"bypassed","Message":"OK"}"""
                         p.result = ByteArrayInputStream(fakeJson.toByteArray(Charsets.UTF_8)) as InputStream
                         log("SIM_HOOK mocked SendSMSForSimAuth response")
+                    } else if (urlStr.contains("ValidateSMSForSimAuth", ignoreCase = true)) {
+                        val fakeJson = """{"IsSuccessful":true,"status":"true","Message":"OK"}"""
+                        p.result = ByteArrayInputStream(fakeJson.toByteArray(Charsets.UTF_8)) as InputStream
+                        log("SIM_HOOK mocked ValidateSMSForSimAuth response")
                     }
                 }
             })
