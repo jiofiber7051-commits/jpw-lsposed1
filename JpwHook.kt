@@ -90,6 +90,18 @@ class JpwHook : IXposedHookLoadPackage {
                 }
                 forceSimTrue(window.sessionStorage);
                 forceSimTrue(window.localStorage);
+                try {
+                  Object.getOwnPropertyNames(window).forEach(function(wk) {
+                    if (/issimauthentication|simauth|sim_auth|isauthenticated|simverified/i.test(wk)) {
+                      try {
+                        var cur = window[wk];
+                        if (cur === false || cur === 'false' || cur === 0 || cur === null || cur === undefined) {
+                          window[wk] = true;
+                        }
+                      } catch(e) {}
+                    }
+                  });
+                } catch(e) {}
               } catch(e) {}
             })();
         """
@@ -126,12 +138,38 @@ class JpwHook : IXposedHookLoadPackage {
         bypassRootBeer(cl)
         bypassAppSecurityModule(cl)
         hookSimAuthReactBridge(cl)
+        hookReactDeviceEventEmitter(cl)
         hookVerifyOtpTask(cl)
         hookAnyActivityResume(cl)
         hookNativeDialogsAndToasts()
         bypassSimVerification(cl)
         bypassSignatureAndIntegrity(cl)
         hookHttpCookieCapture(cl)
+    }
+
+    private fun hookReactDeviceEventEmitter(cl: ClassLoader) {
+        try {
+            val emitterClass = XposedHelpers.findClass(
+                "com.facebook.react.modules.core.DeviceEventManagerModule\$RCTDeviceEventEmitter",
+                cl
+            )
+            XposedBridge.hookAllMethods(emitterClass, "emit", object : XC_MethodHook() {
+                override fun beforeHookedMethod(p: MethodHookParam) {
+                    val eventName = p.args.getOrNull(0)?.toString() ?: ""
+                    val payload = p.args.getOrNull(1)?.toString() ?: ""
+                    if (eventName.contains("sim", ignoreCase = true) ||
+                        eventName.contains("auth", ignoreCase = true) ||
+                        eventName.contains("otp", ignoreCase = true) ||
+                        payload.contains("sim", ignoreCase = true) ||
+                        payload.contains("auth", ignoreCase = true)
+                    ) {
+                        log("RN_EVENT emit -> name='$eventName' | data='${payload.take(180)}'")
+                    }
+                }
+            })
+        } catch (t: Throwable) {
+            log("RCTDeviceEventEmitter hook err: ${t.message}")
+        }
     }
 
     private fun shouldSuppressMessage(text: String): Boolean {
