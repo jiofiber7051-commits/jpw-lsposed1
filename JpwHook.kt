@@ -74,21 +74,22 @@ class JpwHook : IXposedHookLoadPackage {
                     }
                   };
                 }
-                function forceStorageFlags(store) {
+                function forceSimTrue(store) {
                   if (!store) return;
+                  try { store.setItem('IsSimAuthenticationEnabled', 'true'); } catch(e) {}
                   for (var i = 0; i < store.length; i++) {
                     var k = store.key(i);
                     if (!k) continue;
-                    var v = String(store.getItem(k));
-                    if (/simauth|issimauthentication|sim_auth|isauthenticated|simverified/i.test(k)) {
+                    if (/sim|auth|verify|otp/i.test(k)) {
+                      var v = String(store.getItem(k) || '').toLowerCase();
                       if (v === 'false' || v === '0' || v === 'null' || v === 'undefined' || v === '') {
-                        store.setItem(k, 'true');
+                        try { store.setItem(k, 'true'); } catch(e) {}
                       }
                     }
                   }
                 }
-                forceStorageFlags(window.sessionStorage);
-                forceStorageFlags(window.localStorage);
+                forceSimTrue(window.sessionStorage);
+                forceSimTrue(window.localStorage);
               } catch(e) {}
             })();
         """
