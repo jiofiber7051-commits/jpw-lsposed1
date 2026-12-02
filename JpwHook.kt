@@ -74,18 +74,21 @@ class JpwHook : IXposedHookLoadPackage {
                     }
                   };
                 }
-                window.__jpwDumpAuth = function() {
-                  var items = {};
-                  for (var i = 0; i < sessionStorage.length; i++) {
-                    var k = sessionStorage.key(i);
-                    var v = String(sessionStorage.getItem(k));
-                    items[k] = v.length > 200 ? ('[len=' + v.length + ']') : v;
+                function forceStorageFlags(store) {
+                  if (!store) return;
+                  for (var i = 0; i < store.length; i++) {
+                    var k = store.key(i);
+                    if (!k) continue;
+                    var v = String(store.getItem(k));
+                    if (/simauth|issimauthentication|sim_auth|isauthenticated|simverified/i.test(k)) {
+                      if (v === 'false' || v === '0' || v === 'null' || v === 'undefined' || v === '') {
+                        store.setItem(k, 'true');
+                      }
+                    }
                   }
-                  return JSON.stringify({
-                    href: location.href,
-                    ss: items
-                  });
-                };
+                }
+                forceStorageFlags(window.sessionStorage);
+                forceStorageFlags(window.localStorage);
               } catch(e) {}
             })();
         """
